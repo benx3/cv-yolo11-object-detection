@@ -1,0 +1,28 @@
+# YouTube Live Stream Configuration
+stream:
+  youtube_url: "https://www.youtube.com/watch?v=sECNGJvGpwA"
+  
+  # Stream extraction settings
+  ytdlp_options:
+    format: "best[ext=mp4]/best"  # Prefer mp4 format
+    no_warnings: true
+    quiet: false
+  
+  # FFmpeg settings for frame extraction
+  ffmpeg:
+    pix_fmt: "bgr24"  # OpenCV-compatible format
+    format: "rawvideo"
+    buffer_size: 52428800  # 50MB buffer (increased for smoother playback)
+  
+  # Reconnection settings (YouTube URLs expire ~6 hours)
+  reconnect:
+    max_attempts: 10
+    retry_delay: 10  # seconds
+    url_refresh_interval: 18000  # Refresh URL every 5 hours (18000s)
+  
+  # Frame processing
+  processing:
+    target_fps: 20  # Original stable FPS
+    frame_skip: 1  # Process every frame for accurate tracking
+    resize_width: 1280  
+    resize_height: 720  # 720p HD quality

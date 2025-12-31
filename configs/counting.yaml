@@ -1,0 +1,75 @@
+# Vehicle Counting Configuration
+
+# Counting lines (bidirectional)
+counting_lines:
+  - name: "Main Road"
+    enabled: true
+    # Line coordinates: [[x1, y1], [x2, y2]]
+    # Adjusted for 1280x720 resolution (2/3 of 1920x1080)
+    coords: [[33, 300], [1247, 300]]  # Horizontal line at y=300 (scaled for 720p)
+    
+    # Directions to count (bidirectional)
+    # For horizontal line: vehicles crossing from top-to-bottom and bottom-to-top
+    directions:
+      - "left_to_right"
+      - "right_to_left"
+      - "top_to_bottom"
+      - "bottom_to_top"
+    
+    # Visual settings - BRIGHT YELLOW for visibility
+    line_color: [0, 255, 255]  # Bright Yellow (BGR)
+    line_thickness: 1
+    text_offset: [10, -10]  # Text position relative to line
+
+# Region of Interest (ROI) - optional polygon-based counting
+roi_regions:
+  - name: "Detection Zone"
+    enabled: false
+    # Polygon vertices for ROI
+    vertices: [[200, 300], [1720, 300], [1720, 780], [200, 780]]
+    color: [255, 0, 0]  # Blue (BGR)
+    alpha: 0.3  # Transparency
+
+# Counting logic settings
+counting:
+  # Minimum track length before counting (frames) - REDUCED to 2 for faster counting
+  min_track_length: 2
+  
+  # Maximum time to keep track state (seconds)
+  track_timeout: 30
+  
+  # Distance threshold for center movement (pixels)
+  min_movement_distance: 10
+  
+  # Count aggregation windows
+  time_windows:
+    - 60    # Per minute
+    - 300   # Per 5 minutes
+    - 3600  # Per hour
+
+# Vehicle classes to count
+vehicle_classes:
+  1: "bicycle"
+  2: "car"
+  3: "motorcycle"
+  5: "bus"
+  7: "truck"
+
+# Visualization settings
+visualization:
+  show_bbox: true
+  show_track_id: true
+  show_class_label: true
+  show_confidence: false
+  
+  # Font settings
+  font_scale: 0.6
+  font_thickness: 2
+  
+  # Colors per class (BGR)
+  class_colors:
+    1: [255, 255, 0]   # bicycle - Cyan
+    2: [0, 255, 0]     # car - Green
+    3: [0, 165, 255]   # motorcycle - Orange
+    5: [0, 0, 255]     # bus - Red
+    7: [255, 0, 255]   # truck - Magenta

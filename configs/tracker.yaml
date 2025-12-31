@@ -1,0 +1,38 @@
+# ByteTrack Tracker Configuration
+
+# ByteTrack parameters (optimized for vehicle tracking)
+tracker_type: bytetrack
+
+bytetrack:
+  # Track activation and confirmation
+  track_high_thresh: 0.5  # High confidence threshold for track activation
+  track_low_thresh: 0.1   # Low confidence threshold for track recovery
+  new_track_thresh: 0.6   # Threshold for creating new tracks
+  
+  # Track lifecycle
+  track_buffer: 30        # Frames to keep lost tracks (1-2 seconds at 30fps)
+  match_thresh: 0.8       # IoU threshold for matching detections to tracks
+  
+  # Aspect ratio and motion model
+  aspect_ratio_thresh: 3.0  # Max aspect ratio for valid tracks
+  min_box_area: 10         # Minimum bounding box area (pixels²)
+  
+  # Motion model
+  mot20: false  # Use standard MOT (not MOT20)
+
+# Track filtering
+filtering:
+  # Minimum number of frames a track must appear to be valid
+  min_hits: 3
+  
+  # Maximum age before track is removed (frames)
+  max_age: 30
+  
+  # Confidence threshold for track updates
+  min_confidence: 0.3
+
+# Visualization
+visualization:
+  show_trajectories: false  # Show track paths (can be slow)
+  trajectory_length: 30     # Number of points in trajectory
+  trajectory_thickness: 2

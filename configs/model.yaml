@@ -1,0 +1,29 @@
+# YOLO11 Model Configuration
+model:
+  weights: "yolo11l.pt"  # Use large model for RTX 4060 Ti
+  device: 0  # CUDA device (0 for first GPU)
+  half: true  # Enable FP16 for 2x speedup
+  conf_threshold: 0.5  # Stable threshold
+  iou_threshold: 0.5  # NMS IoU threshold
+  
+# Target vehicle classes (COCO dataset)
+classes:
+  - 1   # bicycle
+  - 2   # car
+  - 3   # motorcycle (includes electric motorcycles)
+  - 5   # bus
+  - 7   # truck
+
+class_names:
+  1: "bicycle"
+  2: "car"
+  3: "motorcycle"
+  5: "bus"
+  7: "truck"
+
+# Inference settings
+inference:
+  imgsz: 1280  # Original size for good quality at 720p
+  max_det: 300  # Maximum detections per frame
+  agnostic_nms: false  # Class-agnostic NMS
+  augment: false  # Keep disabled for performance
