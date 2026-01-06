@@ -3,6 +3,8 @@ ROI (Region of Interest) Counter
 Counts vehicles entering/exiting defined polygon regions.
 """
 from typing import List, Dict, Tuple, Optional
+from collections import defaultdict
+import time
 import cv2
 import numpy as np
 from loguru import logger
@@ -49,22 +51,26 @@ class ROIRegion:
     
     def draw(self, frame: np.ndarray) -> np.ndarray:
         """Draw the ROI region on frame with transparency."""
+        # CRITICAL: Ensure frame is writable (ffmpeg frames are readonly)
+        if not frame.flags.writeable:
+            frame = frame.copy()
+        
         # Create overlay for transparency
         overlay = frame.copy()
         
         # Draw filled polygon
         cv2.fillPoly(overlay, [self.vertices], self.color)
         
-        # Blend with original frame
-        cv2.addWeighted(overlay, self.alpha, frame, 1 - self.alpha, 0, frame)
+        # Blend with original frame - write to new array to avoid readonly issues
+        blended = cv2.addWeighted(overlay, self.alpha, frame, 1 - self.alpha, 0)
         
-        # Draw border
-        cv2.polylines(frame, [self.vertices], True, self.color, 2)
+        # Draw border on blended frame
+        cv2.polylines(blended, [self.vertices], True, self.color, 2)
         
         # Draw region name
         centroid = self.vertices.mean(axis=0).astype(int)
         cv2.putText(
-            frame,
+            blended,
             self.name,
             tuple(centroid),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -73,7 +79,7 @@ class ROIRegion:
             2
         )
         
-        return frame
+        return blended
 
 
 class ROICounter:
@@ -89,10 +95,25 @@ class ROICounter:
         self.regions: List[ROIRegion] = []
         self._create_regions(config)
         
+        # Vehicle classes to track (same as line counter)
+        self.vehicle_classes = config.get('vehicle_classes', {
+            1: "bicycle",
+            2: "car",
+            3: "motorcycle",
+            5: "bus",
+            7: "truck"
+        })
+        
         # Track states: {track_id: {region_name: inside_status}}
         self.track_states: Dict[int, Dict[str, bool]] = {}
         
-        # Counts: {region_name: {'enter': count, 'exit': count}}
+        # Track info: {track_id: {'class_name': str, 'last_seen': timestamp, 'last_position': (x,y)}}
+        self.track_info: Dict[int, Dict] = {}
+        
+        # Track timeout (seconds) - keep track state even after not seeing the vehicle
+        self.track_timeout = 5.0
+        
+        # Counts: {region_name: {'enter': {class: count}, 'exit': {class: count}}}
         self.counts: Dict[str, Dict[str, int]] = {}
         self._initialize_counts()
         
@@ -115,7 +136,10 @@ class ROICounter:
     def _initialize_counts(self):
         """Initialize count dictionaries."""
         for region in self.regions:
-            self.counts[region.name] = {'enter': 0, 'exit': 0}
+            self.counts[region.name] = {
+                'enter': defaultdict(int),  # {class_name: count}
+                'exit': defaultdict(int)    # {class_name: count}
+            }
     
     def update(self, detections: List[Dict]):
         """
@@ -124,18 +148,31 @@ class ROICounter:
         Args:
             detections: List of detection dicts with track_id and center
         """
+        current_time = time.time()
+        active_tracks = set()
+        
+        # Process current detections
         for det in detections:
             track_id = det['track_id']
             if track_id is None:
                 continue
             
+            active_tracks.add(track_id)
             center = det['center']
+            class_name = det['class_name']
             
             # Initialize track state if new
             if track_id not in self.track_states:
                 self.track_states[track_id] = {
                     region.name: False for region in self.regions
                 }
+            
+            # Update track info
+            self.track_info[track_id] = {
+                'class_name': class_name,
+                'last_seen': current_time,
+                'last_position': center
+            }
             
             # Check each region
             for region in self.regions:
@@ -145,22 +182,55 @@ class ROICounter:
                 # Detect enter/exit events
                 if not was_inside and is_inside:
                     # Entered region
-                    self.counts[region.name]['enter'] += 1
-                    logger.info(
-                        f"Track {track_id} ({det['class_name']}) "
-                        f"ENTERED region '{region.name}'"
+                    self.counts[region.name]['enter'][class_name] += 1
+                    total_in = sum(self.counts[region.name]['enter'].values())
+                    logger.warning(
+                        f"🚗 Track {track_id} ({class_name}) "
+                        f"ENTERED region '{region.name}' | Total IN: {total_in} ({class_name}: {self.counts[region.name]['enter'][class_name]})"
                     )
                 
                 elif was_inside and not is_inside:
                     # Exited region
-                    self.counts[region.name]['exit'] += 1
-                    logger.info(
-                        f"Track {track_id} ({det['class_name']}) "
-                        f"EXITED region '{region.name}'"
+                    self.counts[region.name]['exit'][class_name] += 1
+                    total_out = sum(self.counts[region.name]['exit'].values())
+                    logger.warning(
+                        f"🚗 Track {track_id} ({class_name}) "
+                        f"EXITED region '{region.name}' | Total OUT: {total_out} ({class_name}: {self.counts[region.name]['exit'][class_name]})"
                     )
                 
                 # Update state
                 self.track_states[track_id][region.name] = is_inside
+        
+        # Handle tracks that disappeared (possible exits)
+        # Check tracks that haven't been seen recently
+        tracks_to_remove = []
+        for track_id, info in self.track_info.items():
+            if track_id not in active_tracks:
+                # Track not in current frame
+                time_since_seen = current_time - info['last_seen']
+                
+                if time_since_seen > self.track_timeout:
+                    # Track has timed out - check if it was inside and count as exit
+                    if track_id in self.track_states:
+                        for region in self.regions:
+                            if self.track_states[track_id][region.name]:
+                                # Was inside, now gone - count as exit
+                                class_name = info['class_name']
+                                self.counts[region.name]['exit'][class_name] += 1
+                                total_out = sum(self.counts[region.name]['exit'].values())
+                                logger.warning(
+                                    f"🚗 Track {track_id} ({class_name}) "
+                                    f"TIMEOUT EXIT from '{region.name}' | Total OUT: {total_out} ({class_name}: {self.counts[region.name]['exit'][class_name]})"
+                                )
+                    
+                    tracks_to_remove.append(track_id)
+        
+        # Clean up old tracks
+        for track_id in tracks_to_remove:
+            if track_id in self.track_states:
+                del self.track_states[track_id]
+            if track_id in self.track_info:
+                del self.track_info[track_id]
     
     def get_counts(self) -> Dict[str, Dict[str, int]]:
         """Get current counts for all regions."""
@@ -175,19 +245,71 @@ class ROICounter:
     def draw_counts(self, frame: np.ndarray, position: Tuple[int, int] = (10, 400)) -> np.ndarray:
         """Draw ROI count statistics on frame."""
         x, y = position
+        line_height = 25
         
-        for i, (region_name, counts) in enumerate(self.counts.items()):
-            y_offset = y + i * 60
+        # Define class order (same as line counter)
+        class_order = ["bicycle", "car", "motorcycle", "bus", "truck"]
+        
+        for region_idx, (region_name, counts) in enumerate(self.counts.items()):
+            current_y = y + region_idx * 120  # More space for multi-line display
             
-            text = f"{region_name}: In={counts['enter']}, Out={counts['exit']}"
-            cv2.putText(
+            # Region title with background
+            title = f"ROI: {region_name}"
+            (title_width, title_height), _ = cv2.getTextSize(
+                title, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2
+            )
+            cv2.rectangle(
                 frame,
-                text,
-                (x, y_offset),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 0),
-                2
+                (x - 5, current_y - title_height - 5),
+                (x + title_width + 5, current_y + 5),
+                (0, 100, 0),  # Dark green background
+                -1
+            )
+            cv2.putText(
+                frame, title, (x, current_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2
+            )
+            current_y += line_height
+            
+            # IN counts - show all classes
+            enter_counts = counts['enter']
+            total_in = sum(enter_counts.values())
+            in_parts = [f"{cls}={enter_counts.get(cls, 0)}" for cls in class_order]
+            in_text = f"  IN({total_in}): " + ", ".join(in_parts)
+            (in_width, in_height), _ = cv2.getTextSize(
+                in_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+            )
+            cv2.rectangle(
+                frame,
+                (x - 5, current_y - in_height - 5),
+                (x + in_width + 5, current_y + 5),
+                (0, 0, 0),  # Black background
+                -1
+            )
+            cv2.putText(
+                frame, in_text, (x, current_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2  # Green
+            )
+            current_y += line_height
+            
+            # OUT counts - show all classes
+            exit_counts = counts['exit']
+            total_out = sum(exit_counts.values())
+            out_parts = [f"{cls}={exit_counts.get(cls, 0)}" for cls in class_order]
+            out_text = f"  OUT({total_out}): " + ", ".join(out_parts)
+            (out_width, out_height), _ = cv2.getTextSize(
+                out_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+            )
+            cv2.rectangle(
+                frame,
+                (x - 5, current_y - out_height - 5),
+                (x + out_width + 5, current_y + 5),
+                (0, 0, 0),  # Black background
+                -1
+            )
+            cv2.putText(
+                frame, out_text, (x, current_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2  # Red
             )
         
         return frame

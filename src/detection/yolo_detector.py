@@ -214,11 +214,8 @@ class VehicleDetector:
         Returns:
             Annotated frame
         """
-        # Ensure frame is writable (handle readonly arrays from frombuffer)
-        if not frame.flags.writeable:
-            annotated = frame.copy()
-        else:
-            annotated = frame
+        # Don't copy frame if already writable - saves memory/time
+        annotated = frame
         
         # Color map for classes (BGR)
         color_map = {
@@ -236,34 +233,33 @@ class VehicleDetector:
             # Get color
             color = color_map.get(det['class_id'], (255, 255, 255))
             
-            # Draw bounding box (thinner for speed)
+            # Draw bounding box (ultra thin for speed)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 1)
             
-            # Prepare label (simplified)
+            # Only draw label for cars with track ID (skip others for speed)
             if show_track_id and det['track_id'] is not None:
                 label = f"{det['class_name']} | ID:{det['track_id']}"
-            else:
-                label = det['class_name']
-            
-            # Draw label with simple background (no getTextSize call)
-            cv2.rectangle(
-                annotated,
-                (x1, y1 - 20),
-                (x1 + len(label) * 10, y1),
-                color,
-                -1
-            )
-            
-            # Draw label text (smaller font for speed)
-            cv2.putText(
-                annotated,
-                label,
-                (x1, y1 - 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,  # Smaller font
-                (0, 0, 0),
-                1  # Thinner text
-            )
+                
+                # Simple background - fixed size
+                label_bg_height = 18
+                cv2.rectangle(
+                    annotated,
+                    (x1, y1 - label_bg_height),
+                    (x1 + len(label) * 8, y1),
+                    color,
+                    -1
+                )
+                
+                # Draw label text (optimized)
+                cv2.putText(
+                    annotated,
+                    label,
+                    (x1 + 2, y1 - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4,  # Smaller font
+                    (0, 0, 0),
+                    1
+                )
         
         return annotated
     

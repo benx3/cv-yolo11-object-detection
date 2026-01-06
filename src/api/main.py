@@ -22,6 +22,7 @@ class SharedState:
         self.count_manager = None
         self.track_manager = None
         self.detector = None
+        self.roi_counter = None  # ROI counter for zone-based counting
         self.is_running = False
         self.fps = 0.0
         self.total_frames_processed = 0
@@ -174,6 +175,52 @@ async def get_counts(window: str = "1m"):
         )
 
 
+@app.get("/roi_counts")
+async def get_roi_counts():
+    """
+    Get ROI (Region of Interest) counts - vehicles entering detection zones.
+    Returns counts for each region with IN counts by vehicle class.
+    """
+    if not shared_state.roi_counter:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "ROI counter not initialized"}
+        )
+    
+    try:
+        roi_counts = shared_state.roi_counter.get_counts()
+        
+        # Format response with IN counts
+        result = {
+            'regions': {},
+            'total_by_class': {},
+            'grand_total': 0
+        }
+        
+        for region_name, counts in roi_counts.items():
+            enter_counts = dict(counts.get('enter', {}))
+            region_total = sum(enter_counts.values())
+            
+            result['regions'][region_name] = {
+                'counts': enter_counts,
+                'total': region_total
+            }
+            
+            # Aggregate totals across all regions
+            for class_name, count in enter_counts.items():
+                result['total_by_class'][class_name] = result['total_by_class'].get(class_name, 0) + count
+                result['grand_total'] += count
+        
+        return result
+        
+    except Exception as e:
+        logger.error(f"Error getting ROI counts: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e)}
+        )
+
+
 @app.get("/history")
 async def get_history():
     """Get count history as time series data."""
@@ -225,26 +272,43 @@ async def get_model_info():
 
 
 def generate_video_stream():
-    """Generate MJPEG video stream."""
+    """
+    Generate MJPEG video stream with FIXED FPS output.
+    This ensures smooth playback regardless of inference speed.
+    """
     import time as sync_time
+    
+    TARGET_FPS = 25  # Fixed output FPS
+    FRAME_INTERVAL = 1.0 / TARGET_FPS  # 40ms between frames
+    
+    last_send_time = sync_time.time()
+    
     while True:
+        current_time = sync_time.time()
+        elapsed = current_time - last_send_time
+        
+        # Wait until it's time for next frame (fixed FPS)
+        if elapsed < FRAME_INTERVAL:
+            sync_time.sleep(FRAME_INTERVAL - elapsed)
+            continue
+        
+        # Time for next frame
         if shared_state.latest_frame is not None:
-            # Encode frame as JPEG with high quality
+            last_send_time = sync_time.time()
+            
+            # Encode frame as JPEG
             ret, buffer = cv2.imencode('.jpg', shared_state.latest_frame, 
-                                      [cv2.IMWRITE_JPEG_QUALITY, 95,  # Higher quality
-                                       cv2.IMWRITE_JPEG_OPTIMIZE, 1])  # Optimize encoding
+                                      [cv2.IMWRITE_JPEG_QUALITY, 85])
             
             if ret:
                 frame_bytes = buffer.tobytes()
-                
-                # Yield frame in MJPEG format
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n'
                        b'Content-Length: ' + str(len(frame_bytes)).encode() + b'\r\n\r\n' + 
                        frame_bytes + b'\r\n')
-        
-        # Small delay to control frame rate (30 FPS)
-        sync_time.sleep(0.033)
+        else:
+            # No frame yet, small sleep
+            sync_time.sleep(0.01)
 
 
 @app.get("/video_feed")

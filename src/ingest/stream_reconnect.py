@@ -168,6 +168,11 @@ class ResilientStreamReader:
         
         logger.info("ResilientStreamReader initialized")
     
+    @property
+    def frame_skip(self) -> int:
+        """Get frame skip value from underlying stream reader."""
+        return self.stream_reader.frame_skip
+    
     def start(self) -> bool:
         """Start the stream."""
         # connect() already calls start_reading() internally

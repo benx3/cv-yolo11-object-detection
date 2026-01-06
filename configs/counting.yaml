@@ -3,13 +3,13 @@
 # Counting lines (bidirectional)
 counting_lines:
   - name: "Main Road"
-    enabled: true
+    enabled: false
     # Line coordinates: [[x1, y1], [x2, y2]]
     # Adjusted for 1280x720 resolution (2/3 of 1920x1080)
-    coords: [[33, 300], [1247, 300]]  # Horizontal line at y=300 (scaled for 720p)
+    coords: [[368, 220], [1030, 293]]  # Horizontal line at y=300 (scaled for 720p)
     
     # Directions to count (bidirectional)
-    # For horizontal line: vehicles crossing from top-to-bottom and bottom-to-top
+    # For horizontal line: vehicles crossing from left-to-right and right-to-left
     directions:
       - "left_to_right"
       - "right_to_left"
@@ -24,12 +24,23 @@ counting_lines:
 # Region of Interest (ROI) - optional polygon-based counting
 roi_regions:
   - name: "Detection Zone"
-    enabled: false
+    enabled: true
     # Polygon vertices for ROI
-    vertices: [[200, 300], [1720, 300], [1720, 780], [200, 780]]
+    vertices: [[402, 717], [824, 166], [761, 156], [623, 164],[587, 190],[9, 411],[13, 704]]
     color: [255, 0, 0]  # Blue (BGR)
-    alpha: 0.3  # Transparency
+    alpha: 0.1  # Transparency
 
+# Violation Zones - No Parking / Restricted Areas
+violation_zones:
+  - name: "No Parking Zone"
+    enabled: true  # Set to true to enable violation detection
+    # Polygon vertices for violation zone (use get_roi_coordinates.py to get coords)
+    vertices: [[437, 718], [792, 259],  [932, 264],[957, 715]]
+    color: [0, 0, 255]  # Red (BGR) for warning
+    alpha: 0.2  # Transparency
+    stop_threshold: 30  # Seconds - vehicle stopped this long = violation
+    movement_threshold: 10  # Pixels - movement less than this = "stopped"    
+    target_classes: ["car", "bus", "truck"]  # Only detect these vehicles (ignore bicycle, motorcycle)
 # Counting logic settings
 counting:
   # Minimum track length before counting (frames) - REDUCED to 2 for faster counting
@@ -60,7 +71,7 @@ visualization:
   show_bbox: true
   show_track_id: true
   show_class_label: true
-  show_confidence: false
+  show_confidence: true
   
   # Font settings
   font_scale: 0.6

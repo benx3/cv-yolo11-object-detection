@@ -32,8 +32,8 @@ function App() {
   useEffect(() => {
     const fetchData = async () => {
       try {
-        // Fetch counts
-        const countsRes = await fetch(`${API_BASE}/counts?window=lifetime`)
+        // Fetch ROI counts (vehicles IN detection zone)
+        const countsRes = await fetch(`${API_BASE}/roi_counts`)
         if (countsRes.ok) {
           const data = await countsRes.json()
           setCounts(data)
@@ -97,7 +97,7 @@ function App() {
         <div className="card">
           <div className="metric-card total-card">
             <div className="vehicle-icon">🚗</div>
-            <div className="metric-label">Total Vehicles</div>
+            <div className="metric-label">Total Vehicles IN</div>
             <div className="metric-value total-value">{counts.grand_total || 0}</div>
           </div>
         </div>
