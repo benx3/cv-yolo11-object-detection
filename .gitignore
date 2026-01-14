@@ -48,3 +48,6 @@ test_*.mp4
 .envrc
 
 frontend/node_modules/
+
+docs/
+xevipham/
