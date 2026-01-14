@@ -214,7 +214,9 @@ class VehicleDetector:
         Returns:
             Annotated frame
         """
-        # Don't copy frame if already writable - saves memory/time
+        # Ensure frame is writable (ffmpeg frames may be readonly)
+        if not frame.flags.writeable:
+            frame = frame.copy()
         annotated = frame
         
         # Color map for classes (BGR)

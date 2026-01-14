@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import './App.css'
+import ViolationGallery from './components/ViolationGallery'
 
 const API_BASE = 'http://localhost:8000'
 const REFRESH_INTERVAL = 2000 // 2 seconds
@@ -28,6 +29,8 @@ function App() {
   const [health, setHealth] = useState({ fps: 0, is_running: false })
   const [isOnline, setIsOnline] = useState(true)
   const [lastUpdate, setLastUpdate] = useState(new Date())
+  const [currentPage, setCurrentPage] = useState('dashboard') // 'dashboard' or 'violations'
+  const [violationCount, setViolationCount] = useState(0)
 
   useEffect(() => {
     const fetchData = async () => {
@@ -49,6 +52,14 @@ function App() {
           setHealth(data)
         }
 
+        // Fetch violation count for badge
+        const violationsRes = await fetch(`${API_BASE}/violations/dates`)
+        if (violationsRes.ok) {
+          const data = await violationsRes.json()
+          const totalViolations = data.dates.reduce((sum, d) => sum + d.count, 0)
+          setViolationCount(totalViolations)
+        }
+
         setLastUpdate(new Date())
       } catch (error) {
         // Silent error - just mark offline
@@ -65,6 +76,11 @@ function App() {
     return () => clearInterval(interval)
   }, [])
 
+  // Show violation gallery page
+  if (currentPage === 'violations') {
+    return <ViolationGallery onBack={() => setCurrentPage('dashboard')} />
+  }
+
   return (
     <div className="app">
       {/* Status Badge */}
@@ -73,6 +89,25 @@ function App() {
           <span className="dot"></span> {isOnline ? 'Live' : 'Offline'}
         </span>
       </div>
+
+      {/* Navigation Menu */}
+      <nav className="nav-menu">
+        <button 
+          className={`nav-btn ${currentPage === 'dashboard' ? 'active' : ''}`}
+          onClick={() => setCurrentPage('dashboard')}
+        >
+          📊 Dashboard
+        </button>
+        <button 
+          className={`nav-btn ${currentPage === 'violations' ? 'active' : ''}`}
+          onClick={() => setCurrentPage('violations')}
+        >
+          🚨 Vi Phạm
+          {violationCount > 0 && (
+            <span className="badge-count">{violationCount}</span>
+          )}
+        </button>
+      </nav>
 
       <div className="container">
         {/* Header */}

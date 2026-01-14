@@ -99,7 +99,7 @@ class StreamReconnectManager:
             numpy.ndarray or None: Frame if successful, None if all retries failed
         """
         # Try reading frame multiple times before declaring failure
-        max_read_attempts = 5
+        max_read_attempts = 3
         
         for attempt in range(max_read_attempts):
             frame = self.stream_reader.read_frame()
@@ -112,7 +112,7 @@ class StreamReconnectManager:
             
             # Frame read failed - wait a bit before retry
             if attempt < max_read_attempts - 1:
-                time.sleep(0.5)  # 500ms between read attempts
+                time.sleep(0.05)  # 50ms between read attempts (fast retry)
         
         # All read attempts failed - now try reconnection
         logger.warning(f"Frame read failed after {max_read_attempts} attempts, initiating reconnection...")
@@ -120,7 +120,7 @@ class StreamReconnectManager:
         # Check if reader thread is still alive (real problem vs temporary slowdown)
         if self.stream_reader.reader_thread and self.stream_reader.reader_thread.is_alive():
             logger.warning("Reader thread still alive - may be temporary slowdown, giving more time...")
-            time.sleep(1.0)  # Give it more time to recover
+            time.sleep(0.2)  # Give it more time to recover (reduced from 1.0s)
             
             # Try one more time before reconnecting
             frame = self.stream_reader.read_frame()

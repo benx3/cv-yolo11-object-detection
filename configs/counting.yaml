@@ -6,7 +6,7 @@ counting_lines:
     enabled: false
     # Line coordinates: [[x1, y1], [x2, y2]]
     # Adjusted for 1280x720 resolution (2/3 of 1920x1080)
-    coords: [[368, 220], [1030, 293]]  # Horizontal line at y=300 (scaled for 720p)
+    coords: [[268, 244], [985, 301]]  # Horizontal line at y=300 (scaled for 720p)
     
     # Directions to count (bidirectional)
     # For horizontal line: vehicles crossing from left-to-right and right-to-left
@@ -40,7 +40,7 @@ violation_zones:
     alpha: 0.2  # Transparency
     stop_threshold: 30  # Seconds - vehicle stopped this long = violation
     movement_threshold: 10  # Pixels - movement less than this = "stopped"    
-    target_classes: ["car", "bus", "truck"]  # Only detect these vehicles (ignore bicycle, motorcycle)
+    target_classes: ["car","bus", "truck"]  
 # Counting logic settings
 counting:
   # Minimum track length before counting (frames) - REDUCED to 2 for faster counting
@@ -71,7 +71,7 @@ visualization:
   show_bbox: true
   show_track_id: true
   show_class_label: true
-  show_confidence: true
+  show_confidence: false
   
   # Font settings
   font_scale: 0.6

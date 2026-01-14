@@ -4,9 +4,13 @@ Detects vehicles that stop/park in restricted zones (No Parking zones).
 """
 from typing import List, Dict, Tuple, Optional
 from collections import defaultdict
+from pathlib import Path
+from datetime import datetime
 import time
 import cv2
 import numpy as np
+import threading
+from queue import Queue, Empty
 from loguru import logger
 
 
@@ -121,7 +125,12 @@ class ViolationDetector:
             config: Configuration dict with violation zones
         """
         self.zones: List[ViolationZone] = []
+        self.config = config  # Store config for later use
         self._create_zones(config)
+        
+        # Get display classes from config (for visualization)
+        # Collect all target_classes from all zones
+        self.display_classes = self._get_all_target_classes(config)
         
         # Track info: {track_id: {
         #   'class_name': str, 
@@ -141,7 +150,87 @@ class ViolationDetector:
         # Total violation count by class
         self.violation_counts: Dict[str, int] = defaultdict(int)
         
+        # Violation capture settings
+        self.capture_enabled = True
+        self.capture_base_dir = Path("xevipham")
+        self.current_frame: Optional[np.ndarray] = None  # Store current frame for capture
+        
+        # Background capture thread (non-blocking)
+        self._capture_queue: Queue = Queue(maxsize=50)  # Max 50 pending captures
+        self._capture_thread: Optional[threading.Thread] = None
+        self._capture_running = False
+        self._start_capture_thread()
+        
         logger.info(f"ViolationDetector initialized with {len(self.zones)} zones")
+        logger.info(f"Violation capture enabled (background thread), saving to: {self.capture_base_dir}")
+    
+    def _start_capture_thread(self):
+        """Start background thread for image capture."""
+        self._capture_running = True
+        self._capture_thread = threading.Thread(target=self._capture_worker, daemon=True)
+        self._capture_thread.start()
+        logger.info("Violation capture background thread started")
+    
+    def _capture_worker(self):
+        """Background worker that processes capture queue."""
+        while self._capture_running:
+            try:
+                # Wait for capture task (timeout to check _capture_running)
+                task = self._capture_queue.get(timeout=1.0)
+                
+                if task is None:  # Poison pill to stop
+                    break
+                
+                # Unpack task
+                frame, track_id, class_name, zone_name = task
+                
+                # Do the actual capture (I/O intensive)
+                self._do_capture(frame, track_id, class_name, zone_name)
+                
+            except Empty:
+                continue  # Timeout, check _capture_running and loop
+            except Exception as e:
+                logger.error(f"Capture worker error: {e}")
+        
+        logger.info("Violation capture background thread stopped")
+    
+    def _do_capture(self, frame: np.ndarray, track_id: int, class_name: str, zone_name: str) -> Optional[str]:
+        """
+        Actually save the image to disk (runs in background thread).
+        """
+        try:
+            # Create folder: xevipham/day-month-year
+            now = datetime.now()
+            date_folder = now.strftime("%d-%m-%Y")
+            save_dir = self.capture_base_dir / date_folder
+            save_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Create filename: classname_trackingID_timestamp.jpg
+            timestamp = now.strftime("%H%M%S")
+            filename = f"{class_name}_{track_id}_{timestamp}.jpg"
+            filepath = save_dir / filename
+            
+            # Save image (this is the slow I/O operation)
+            cv2.imwrite(str(filepath), frame)
+            
+            logger.info(
+                f"📸 Violation captured: {filepath} | "
+                f"Zone: {zone_name}, Class: {class_name}, Track: {track_id}"
+            )
+            
+            return str(filepath)
+            
+        except Exception as e:
+            logger.error(f"Failed to capture violation: {e}")
+            return None
+    
+    def stop(self):
+        """Stop the capture thread."""
+        self._capture_running = False
+        self._capture_queue.put(None)  # Poison pill
+        if self._capture_thread:
+            self._capture_thread.join(timeout=2.0)
+        logger.info("ViolationDetector stopped")
     
     def _create_zones(self, config: dict):
         """Create violation zones from configuration."""
@@ -159,6 +248,72 @@ class ViolationDetector:
                 target_classes=zone_config.get('target_classes', [])  # NEW: filter classes
             )
             self.zones.append(zone)
+    
+    def _get_all_target_classes(self, config: dict) -> List[str]:
+        """
+        Get all target classes from violation zones config.
+        
+        Returns:
+            List of unique vehicle classes to detect violations for
+        """
+        all_classes = set()
+        for zone_config in config.get('violation_zones', []):
+            if zone_config.get('enabled', True):
+                target_classes = zone_config.get('target_classes', [])
+                if target_classes:
+                    all_classes.update(target_classes)
+        
+        # If no target_classes specified, use default vehicle classes from config
+        if not all_classes:
+            vehicle_classes = config.get('vehicle_classes', {})
+            all_classes = set(vehicle_classes.values())
+        
+        # Sort for consistent display order
+        class_order = ['car', 'motorcycle', 'bus', 'truck', 'bicycle']
+        sorted_classes = [c for c in class_order if c in all_classes]
+        # Add any remaining classes not in order
+        sorted_classes.extend([c for c in all_classes if c not in sorted_classes])
+        
+        logger.info(f"Violation detection target classes: {sorted_classes}")
+        return sorted_classes
+    
+    def set_current_frame(self, frame: np.ndarray):
+        """Set current frame reference for violation capture (no copy - fast)."""
+        self.current_frame = frame  # Just store reference, copy only when capturing
+    
+    def capture_violation(self, track_id: int, class_name: str, zone_name: str) -> bool:
+        """
+        Queue violation image capture (non-blocking).
+        
+        Args:
+            track_id: Vehicle track ID
+            class_name: Vehicle class name
+            zone_name: Violation zone name
+            
+        Returns:
+            True if queued successfully, False otherwise
+        """
+        if not self.capture_enabled or self.current_frame is None:
+            logger.warning("Cannot capture: capture disabled or no frame available")
+            return False
+        
+        try:
+            # Copy frame now (before it changes) and queue for background save
+            frame_copy = self.current_frame.copy()
+            
+            # Try to add to queue (non-blocking)
+            try:
+                self._capture_queue.put_nowait((frame_copy, track_id, class_name, zone_name))
+                logger.debug(f"Queued violation capture: {class_name}_{track_id}")
+                return True
+            except:
+                # Queue full - skip this capture (don't block main thread)
+                logger.warning(f"Capture queue full, skipping capture for track {track_id}")
+                return False
+            
+        except Exception as e:
+            logger.error(f"Failed to queue violation capture: {e}")
+            return False
     
     def update(self, detections: List[Dict]):
         """
@@ -240,6 +395,9 @@ class ViolationDetector:
                                 # Add to global violated set - NEVER count this track_id again
                                 self.violated_track_ids.add(track_id)
                                 
+                                # Capture violation image
+                                self.capture_violation(track_id, class_name, zone.name)
+                                
                                 logger.warning(
                                     f"🚨 VIOLATION! Track {track_id} ({class_name}) "
                                     f"stopped {time_in_zone:.1f}s in '{zone.name}' | "
@@ -300,9 +458,9 @@ class ViolationDetector:
         )
         y += line_height
         
-        # Total violations by class
+        # Total violations by class (from config, not hardcoded)
         total_violations = sum(self.violation_counts.values())
-        class_order = [ "car", "bus", "truck"]
+        class_order = self.display_classes  # Read from config instead of hardcode
         
         violation_parts = [
             f"{cls}={self.violation_counts.get(cls, 0)}" 

@@ -3,13 +3,16 @@ FastAPI Backend
 REST API for vehicle counting system.
 """
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
-from typing import Dict, Optional
+from typing import Dict, Optional, List
+from pathlib import Path
 import cv2
 import numpy as np
 import asyncio
+import os
 from loguru import logger
 import sys
 
@@ -23,6 +26,7 @@ class SharedState:
         self.track_manager = None
         self.detector = None
         self.roi_counter = None  # ROI counter for zone-based counting
+        self.violation_detector = None  # Violation detector for parking violations
         self.is_running = False
         self.fps = 0.0
         self.total_frames_processed = 0
@@ -56,6 +60,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Mount static files for violation images
+VIOLATION_DIR = Path("xevipham")
+VIOLATION_DIR.mkdir(exist_ok=True)
+app.mount("/static/violations", StaticFiles(directory=str(VIOLATION_DIR)), name="violation_images")
 
 
 @app.get("/")
@@ -271,28 +280,129 @@ async def get_model_info():
         )
 
 
+# ===================== VIOLATION GALLERY ENDPOINTS =====================
+
+@app.get("/violations/dates")
+async def get_violation_dates():
+    """Get list of dates that have violation images."""
+    try:
+        dates = []
+        if VIOLATION_DIR.exists():
+            for folder in sorted(VIOLATION_DIR.iterdir(), reverse=True):
+                if folder.is_dir():
+                    # Count images in folder
+                    image_count = len(list(folder.glob("*.jpg")))
+                    if image_count > 0:
+                        dates.append({
+                            "date": folder.name,
+                            "count": image_count
+                        })
+        
+        return {"dates": dates}
+        
+    except Exception as e:
+        logger.error(f"Error getting violation dates: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e)}
+        )
+
+
+@app.get("/violations/images/{date}")
+async def get_violation_images(date: str):
+    """Get list of violation images for a specific date."""
+    try:
+        date_folder = VIOLATION_DIR / date
+        
+        if not date_folder.exists():
+            return {"images": []}
+        
+        images = []
+        for img_file in sorted(date_folder.glob("*.jpg"), reverse=True):
+            # Parse filename: classname_trackID_timestamp.jpg
+            filename = img_file.stem
+            parts = filename.split("_")
+            
+            if len(parts) >= 3:
+                class_name = parts[0]
+                track_id = parts[1]
+                timestamp = parts[2]
+                
+                # Format timestamp (HHMMSS -> HH:MM:SS)
+                time_str = f"{timestamp[:2]}:{timestamp[2:4]}:{timestamp[4:6]}" if len(timestamp) >= 6 else timestamp
+            else:
+                class_name = "unknown"
+                track_id = "N/A"
+                time_str = "N/A"
+            
+            images.append({
+                "filename": img_file.name,
+                "url": f"/static/violations/{date}/{img_file.name}",
+                "class_name": class_name,
+                "track_id": track_id,
+                "time": time_str,
+                "size_kb": round(img_file.stat().st_size / 1024, 1)
+            })
+        
+        return {
+            "date": date,
+            "count": len(images),
+            "images": images
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting violation images: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e)}
+        )
+
+
+@app.delete("/violations/images/{date}/{filename}")
+async def delete_violation_image(date: str, filename: str):
+    """Delete a specific violation image."""
+    try:
+        file_path = VIOLATION_DIR / date / filename
+        
+        if not file_path.exists():
+            return JSONResponse(
+                status_code=404,
+                content={"error": "Image not found"}
+            )
+        
+        file_path.unlink()
+        logger.info(f"Deleted violation image: {file_path}")
+        
+        return {"status": "success", "message": f"Deleted {filename}"}
+        
+    except Exception as e:
+        logger.error(f"Error deleting violation image: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e)}
+        )
+
+
+# ===================== VIDEO STREAM =====================
+
 def generate_video_stream():
     """
-    Generate MJPEG video stream with FIXED FPS output.
-    This ensures smooth playback regardless of inference speed.
+    Generate MJPEG video stream at fixed 30 FPS.
+    Matches the processing rate for smooth playback.
     """
     import time as sync_time
     
-    TARGET_FPS = 25  # Fixed output FPS
-    FRAME_INTERVAL = 1.0 / TARGET_FPS  # 40ms between frames
-    
+    TARGET_FPS = 30
+    FRAME_TIME = 1.0 / TARGET_FPS  # 33.3ms per frame
     last_send_time = sync_time.time()
     
     while True:
-        current_time = sync_time.time()
-        elapsed = current_time - last_send_time
+        # Rate limit to 30 FPS
+        now = sync_time.time()
+        elapsed = now - last_send_time
+        if elapsed < FRAME_TIME:
+            sync_time.sleep(FRAME_TIME - elapsed)
         
-        # Wait until it's time for next frame (fixed FPS)
-        if elapsed < FRAME_INTERVAL:
-            sync_time.sleep(FRAME_INTERVAL - elapsed)
-            continue
-        
-        # Time for next frame
         if shared_state.latest_frame is not None:
             last_send_time = sync_time.time()
             

@@ -54,16 +54,17 @@ class YouTubeStreamReader:
         logger.info(f"Extracting stream URL from YouTube: {self.youtube_url}")
         
         try:
-            # Strategy 1: Use cookies from Chrome browser (bypass bot detection)
+            # Try multiple strategies to bypass bot detection
+            # Strategy 1: Use OAuth authentication (recommended)
             cmd = [
                 'yt-dlp', 
                 '-g',
-                '--cookies-from-browser', 'chrome',  # Use Chrome cookies
                 '--extractor-args', 'youtube:player_client=android',  # Use Android client
+                '--user-agent', 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip',
                 self.youtube_url
             ]
             
-            logger.info("Attempting to extract stream URL with Chrome cookies...")
+            logger.info("Attempting to extract stream URL with Android client...")
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -73,22 +74,20 @@ class YouTubeStreamReader:
             
             # If successful, return URL
             if result.returncode == 0:
-                url = result.stdout.strip().split('\n')[0]  # Get first URL
-                if url and url.startswith('http'):
-                    logger.success(f"Stream URL extracted successfully with cookies")
+                url = result.stdout.strip()
+                if url:
+                    logger.success(f"Stream URL extracted successfully (length: {len(url)})")
                     self.last_url_refresh = time.time()
                     return url
             
             # If failed, log error and try fallback
-            logger.warning(f"Chrome cookies method failed: {result.stderr[:200]}")
-            logger.info("Trying fallback method with Android client only...")
+            logger.warning(f"Android client failed: {result.stderr}")
+            logger.info("Trying fallback method with web client...")
             
-            # Strategy 2: Android client without cookies
+            # Strategy 2: Fallback to web client with minimal options
             cmd_fallback = [
                 'yt-dlp', 
                 '-g',
-                '--extractor-args', 'youtube:player_client=android',
-                '--user-agent', 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip',
                 '--no-check-certificate',
                 self.youtube_url
             ]
@@ -173,9 +172,9 @@ class YouTubeStreamReader:
                 # Start background frame reader thread
                 self.start_reading()
                 
-                # Wait for buffer to fill (10 seconds for very stable playback)
-                logger.info("Buffering frames for 10 seconds...")
-                time.sleep(10.0)
+                # Wait for buffer to fill
+                logger.info("Buffering frames...")
+                time.sleep(1.0)  # 1 second buffer
                 
                 # Test read one frame
                 frame = self.read_frame()

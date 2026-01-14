@@ -2,10 +2,13 @@
 Main Application Entry Point
 Orchestrates all components: stream ingestion, detection, tracking, counting, and serving.
 
-Architecture: Producer/Consumer with shared frame buffer
-- Thread 1 (Capture): Read frames from stream → shared variable
-- Thread 2 (Inference): YOLO detection → output_buffer  
-- Thread 3 (Output): Fixed FPS streaming to clients
+Architecture: Producer/Consumer with shared deque buffer
+- Thread 1 (Capture): Read frames from stream → frame_buffer (deque)
+- Thread 2 (Inference): YOLO detection from buffer → shared_state.latest_frame
+- Thread 3 (API): FastAPI server for video streaming
+
+The deque buffer decouples stream input rate from inference rate,
+ensuring smooth video playback regardless of processing speed.
 """
 import sys
 import threading
@@ -35,7 +38,7 @@ logger.add(
 # Import modules
 from src.ingest import ResilientStreamReader
 from src.detection import VehicleDetector, TrackManager
-from src.counting import LineCounter, ROICounter, ViolationDetector, CountManager
+from src.counting import LineCounter, CountManager, ViolationDetector, ROICounter
 from src.api.main import shared_state, run_server
 
 
@@ -53,9 +56,9 @@ class VehicleCountingSystem:
         self.detector: Optional[VehicleDetector] = None
         self.track_manager: Optional[TrackManager] = None
         self.line_counter: Optional[LineCounter] = None
+        self.count_manager: Optional[CountManager] = None
         self.roi_counter: Optional[ROICounter] = None
         self.violation_detector: Optional[ViolationDetector] = None
-        self.count_manager: Optional[CountManager] = None
         
         # === FRAME BUFFER: Large deque for smooth playback ===
         # 600 frames = ~20 seconds buffer at 30 FPS
@@ -63,23 +66,22 @@ class VehicleCountingSystem:
         self.frame_buffer = deque(maxlen=600)
         self.buffer_lock = threading.Lock()
         
-        # Output buffer: processed frame for streaming
-        self.output_frame = None
-        self.output_lock = threading.Lock()
-        
         # Control flags
         self.running = False
+        
+        # Threads
         self.capture_thread: Optional[threading.Thread] = None
         self.inference_thread: Optional[threading.Thread] = None
-        self.output_thread: Optional[threading.Thread] = None
         self.api_thread: Optional[threading.Thread] = None
         
         # Performance metrics
         self.capture_fps = 0.0
         self.inference_fps = 0.0
-        self.output_fps = 0.0
-        self.frame_count = 0
-        self.last_fps_update = time.time()
+        
+        # Feature flags
+        self.line_counter_enabled = False
+        self.roi_counter_enabled = False
+        self.violation_enabled = False
         
         # Initialize components
         self._initialize_components()
@@ -105,7 +107,7 @@ class VehicleCountingSystem:
             logger.info("Initializing track manager...")
             self.track_manager = TrackManager(
                 track_timeout=30.0,
-                min_track_length=1  # Reduced to count vehicles faster
+                min_track_length=1
             )
             
             # 4. Count manager
@@ -118,32 +120,49 @@ class VehicleCountingSystem:
                 track_manager=self.track_manager,
                 config_path="configs/counting.yaml"
             )
+            self.line_counter_enabled = len(self.line_counter.lines) > 0
             
-            # 6. ROI counter
+            # 6. ROI Counter
             logger.info("Initializing ROI counter...")
-            import yaml
-            with open("configs/counting.yaml", 'r', encoding='utf-8') as f:
-                counting_config = yaml.safe_load(f)
-            self.roi_counter = ROICounter(counting_config)
+            try:
+                import yaml
+                with open("configs/counting.yaml", 'r', encoding='utf-8') as f:
+                    counting_config = yaml.safe_load(f)
+                
+                if counting_config.get('roi_regions'):
+                    for region in counting_config.get('roi_regions', []):
+                        if region.get('enabled', True):
+                            self.roi_counter = ROICounter(config=counting_config)
+                            self.roi_counter_enabled = True
+                            logger.info("ROI counter enabled")
+                            break
+                    else:
+                        logger.info("No enabled ROI regions")
+                else:
+                    logger.info("No ROI regions configured")
+            except Exception as e:
+                logger.warning(f"Failed to initialize ROI counter: {e}")
+                self.roi_counter = None
             
             # 7. Violation detector
             logger.info("Initializing violation detector...")
-            self.violation_detector = ViolationDetector(counting_config)
+            try:
+                if counting_config.get('violation_zones'):
+                    for zone in counting_config.get('violation_zones', []):
+                        if zone.get('enabled', True):
+                            self.violation_detector = ViolationDetector(counting_config)
+                            self.violation_enabled = True
+                            logger.info("Violation detector enabled")
+                            break
+                    else:
+                        logger.info("No enabled violation zones")
+                else:
+                    logger.info("No violation zones configured")
+            except Exception as e:
+                logger.warning(f"Failed to initialize violation detector: {e}")
+                self.violation_detector = None
             
-            # Check which counting method is enabled
-            self.line_counter_enabled = any(
-                line.get('enabled', True) 
-                for line in counting_config.get('counting_lines', [])
-            )
-            self.roi_counter_enabled = any(
-                roi.get('enabled', True) 
-                for roi in counting_config.get('roi_regions', [])
-            )
-            self.violation_enabled = any(
-                vz.get('enabled', True)
-                for vz in counting_config.get('violation_zones', [])
-            )
-            
+            # Log feature status
             logger.info(f"Line Counter: {'ENABLED' if self.line_counter_enabled else 'DISABLED'}")
             logger.info(f"ROI Counter: {'ENABLED' if self.roi_counter_enabled else 'DISABLED'}")
             logger.info(f"Violation Detector: {'ENABLED' if self.violation_enabled else 'DISABLED'}")
@@ -152,7 +171,8 @@ class VehicleCountingSystem:
             shared_state.detector = self.detector
             shared_state.track_manager = self.track_manager
             shared_state.count_manager = self.count_manager
-            shared_state.roi_counter = self.roi_counter  # Share ROI counter for API
+            shared_state.roi_counter = self.roi_counter
+            shared_state.violation_detector = self.violation_detector
             
         except Exception as e:
             logger.error(f"Failed to initialize components: {e}")
@@ -166,11 +186,12 @@ class VehicleCountingSystem:
     
     def _capture_thread_func(self):
         """
-        Thread 1: Capture frames from stream.
+        Thread 1 (Producer): Capture frames from stream.
         - Runs at stream speed (~30 FPS)
         - Appends frames to buffer (deque auto-drops old if full)
+        - Decoupled from inference speed
         """
-        logger.info("Capture thread started")
+        logger.info("🎥 Capture thread started")
         capture_count = 0
         last_fps_time = time.time()
         
@@ -192,110 +213,103 @@ class VehicleCountingSystem:
                 now = time.time()
                 if now - last_fps_time >= 1.0:
                     self.capture_fps = capture_count / (now - last_fps_time)
-                    # Log buffer status
                     buffer_size = len(self.frame_buffer)
                     buffer_seconds = buffer_size / 30.0
-                    logger.warning(f"📥 Capture: {self.capture_fps:.1f} FPS, Buffer: {buffer_size} frames ({buffer_seconds:.1f}s)")
+                    logger.debug(f"Capture FPS: {self.capture_fps:.1f}, Buffer: {buffer_size} frames ({buffer_seconds:.1f}s)")
                     capture_count = 0
                     last_fps_time = now
                     
         except Exception as e:
             logger.error(f"Capture thread error: {e}", exc_info=True)
         finally:
-            logger.info("Capture thread stopped")
+            logger.info("🎥 Capture thread stopped")
     
     def _inference_thread_func(self):
         """
-        Thread 2: YOLO inference on GPU.
+        Thread 2 (Consumer): YOLO inference on GPU.
         - Pops frames from buffer (FIFO - oldest first)
-        - Runs YOLO every N frames (for performance)
         - Rate-limited at 30 FPS for smooth output
         - Video is 15-20s behind live but SMOOTH
         """
-        logger.info("Inference thread started")
+        logger.info("🧠 Inference thread started")
+        
+        # Constants
+        TARGET_FPS = 30
+        FRAME_TIME = 1.0 / TARGET_FPS  # 33.3ms per frame
         
         # Wait for buffer to fill (10 seconds = 300 frames)
-        logger.warning("Waiting for buffer to fill (10 seconds)...")
+        logger.warning("⏳ Waiting for buffer to fill (10 seconds)...")
         time.sleep(10.0)
-        logger.warning("Starting inference...")
+        logger.warning("✅ Starting inference...")
         
         inference_count = 0
         last_fps_time = time.time()
-        last_detections = []
-        frame_skip = self.stream_reader.frame_skip
-        skip_counter = 0
-        
-        # Rate limiting: exactly 30 FPS output
-        TARGET_FPS = 30.0
-        FRAME_TIME = 1.0 / TARGET_FPS  # ~33.3ms per frame
+        frame_logged = False
         
         try:
             while self.running:
                 frame_start = time.time()
                 
-                # Get oldest frame from buffer (FIFO)
+                # Pop oldest frame from buffer (FIFO)
                 frame = None
                 with self.buffer_lock:
                     if len(self.frame_buffer) > 0:
                         frame = self.frame_buffer.popleft()
                 
                 if frame is None:
-                    # Buffer empty, wait a bit
-                    time.sleep(0.01)
+                    time.sleep(0.001)
                     continue
                 
-                # YOLO runs every N frames for performance
-                skip_counter += 1
-                run_yolo = (skip_counter >= frame_skip)
+                # Log first frame dimensions
+                if not frame_logged:
+                    logger.info(f"📐 Frame dimensions: {frame.shape[1]}x{frame.shape[0]}")
+                    frame_logged = True
                 
-                if run_yolo:
-                    skip_counter = 0
-                    # Run YOLO detection
-                    results = self.detector.track(frame, persist=True, tracker="bytetrack.yaml")
-                    detections = self.detector.parse_detections(results)
-                    last_detections = detections
-                    
-                    # Only update counters when YOLO runs
-                    new_counts_dict = self.line_counter.update(detections)
+                # === YOLO INFERENCE ===
+                results = self.detector.track(frame, persist=True, tracker="bytetrack.yaml")
+                detections = self.detector.parse_detections(results)
+                
+                # Update line counter
+                new_counts_dict = self.line_counter.update(detections)
+                
+                # Update ROI counter
+                if self.roi_counter:
                     self.roi_counter.update(detections)
-                    self.violation_detector.update(detections)
-                    
-                    if new_counts_dict:
-                        for direction, class_counts in new_counts_dict.items():
-                            for class_name, count in class_counts.items():
-                                for _ in range(count):
-                                    self.count_manager.add_count(direction, class_name)
-                else:
-                    detections = last_detections
                 
-                # Draw visualizations on EVERY frame (smooth video)
-                if self.roi_counter_enabled:
+                # Update violation detector
+                if self.violation_detector:
+                    self.violation_detector.update(detections)
+                
+                # Update count manager
+                if new_counts_dict:
+                    for direction, class_counts in new_counts_dict.items():
+                        for class_name, count in class_counts.items():
+                            for _ in range(count):
+                                self.count_manager.add_count(direction, class_name)
+                
+                # === DRAW VISUALIZATIONS ===
+                # Draw ROI first (background)
+                if self.roi_counter_enabled and self.roi_counter:
                     frame = self.roi_counter.draw_regions(frame)
                     frame = self.roi_counter.draw_counts(frame, position=(10, 30))
-                    frame = self.line_counter.draw_lines(frame)
-                    annotated_frame = self.detector.draw_detections(
-                        frame, detections, show_track_id=True, show_confidence=False
-                    )
-                elif self.line_counter_enabled:
+                
+                # Draw line counter
+                if self.line_counter_enabled:
                     frame = self.line_counter.draw_lines(frame)
                     frame = self.line_counter.draw_counts(frame)
-                    annotated_frame = self.detector.draw_detections(
-                        frame, detections, show_track_id=True, show_confidence=False
-                    )
-                else:
-                    frame = self.line_counter.draw_lines(frame)
-                    frame = self.roi_counter.draw_regions(frame)
-                    annotated_frame = self.detector.draw_detections(
-                        frame, detections, show_track_id=True, show_confidence=False
-                    )
                 
-                if self.violation_enabled:
+                # Draw detections
+                annotated_frame = self.detector.draw_detections(
+                    frame, detections, show_track_id=True, show_confidence=False
+                )
+                
+                # Draw violation zones
+                if self.violation_enabled and self.violation_detector:
                     annotated_frame = self.violation_detector.draw_zones(annotated_frame)
-                    annotated_frame = self.violation_detector.draw_violations(
-                        annotated_frame, position=(10, 500)
-                    )
+                    annotated_frame = self.violation_detector.draw_violations(annotated_frame)
+                    self.violation_detector.set_current_frame(annotated_frame)
                 
-                # Update output buffer
+                # === OUTPUT ===
                 shared_state.latest_frame = annotated_frame
                 shared_state.total_frames_processed += 1
                 
@@ -318,33 +332,36 @@ class VehicleCountingSystem:
                     if int(now) % 30 == 0:
                         summary = self.count_manager.get_summary()
                         lifetime = summary.get('lifetime', {})
+                        buffer_size = len(self.frame_buffer)
                         logger.warning(
-                            f"📊 [STATS] Capture: {self.capture_fps:.1f} FPS, "
-                            f"Inference: {self.inference_fps:.1f} FPS, "
+                            f"📊 [STATS] Inference: {self.inference_fps:.1f} FPS, "
+                            f"Capture: {self.capture_fps:.1f} FPS, "
+                            f"Buffer: {buffer_size} frames, "
                             f"Total: {lifetime.get('grand_total', 0)}"
                         )
-                        
+                
         except Exception as e:
             logger.error(f"Inference thread error: {e}", exc_info=True)
         finally:
-            logger.info("Inference thread stopped")
+            logger.info("🧠 Inference thread stopped")
     
     def _run_api_server(self):
-        """Run FastAPI server in separate thread."""
-        logger.info("Starting API server thread...")
+        """Thread 3: Run FastAPI server for video streaming."""
+        logger.info("🌐 Starting API server thread...")
         try:
             run_server(host="0.0.0.0", port=8000)
         except Exception as e:
             logger.error(f"API server error: {e}", exc_info=True)
     
     def start(self):
-        """Start the vehicle counting system."""
+        """Start the vehicle counting system with 3-thread architecture."""
         if self.running:
             logger.warning("System is already running")
             return
         
         logger.info("=" * 80)
         logger.info("STARTING VEHICLE COUNTING SYSTEM")
+        logger.info("Architecture: Producer/Consumer with 3 threads")
         logger.info("=" * 80)
         
         try:
@@ -359,8 +376,8 @@ class VehicleCountingSystem:
             self.running = True
             shared_state.is_running = True
             
-            # Start Thread 1: Capture
-            logger.info("Starting capture thread...")
+            # Start Thread 1: Capture (Producer)
+            logger.info("Starting Thread 1 (Capture)...")
             self.capture_thread = threading.Thread(
                 target=self._capture_thread_func,
                 name="CaptureThread",
@@ -368,8 +385,8 @@ class VehicleCountingSystem:
             )
             self.capture_thread.start()
             
-            # Start Thread 2: Inference
-            logger.info("Starting inference thread...")
+            # Start Thread 2: Inference (Consumer)
+            logger.info("Starting Thread 2 (Inference)...")
             self.inference_thread = threading.Thread(
                 target=self._inference_thread_func,
                 name="InferenceThread",
@@ -377,8 +394,8 @@ class VehicleCountingSystem:
             )
             self.inference_thread.start()
             
-            # Start API server thread
-            logger.info("Starting API server thread...")
+            # Start Thread 3: API Server
+            logger.info("Starting Thread 3 (API)...")
             self.api_thread = threading.Thread(
                 target=self._run_api_server,
                 name="APIServer",
@@ -387,12 +404,13 @@ class VehicleCountingSystem:
             self.api_thread.start()
             
             logger.success("=" * 80)
-            logger.success("SYSTEM STARTED SUCCESSFULLY")
+            logger.success("🚀 SYSTEM STARTED SUCCESSFULLY")
             logger.success("=" * 80)
-            logger.info("Architecture: Producer/Consumer with 3 threads")
-            logger.info("  - Capture Thread: Stream → Queue (drop old if full)")
-            logger.info("  - Inference Thread: Queue → YOLO → Output")
-            logger.info("  - API Server: Fixed FPS streaming")
+            logger.info("Architecture:")
+            logger.info("  🎥 Thread 1 (Capture): Stream → Buffer")
+            logger.info("  🧠 Thread 2 (Inference): Buffer → YOLO → Output")
+            logger.info("  🌐 Thread 3 (API): FastAPI Server")
+            logger.info(f"Buffer size: {self.frame_buffer.maxlen} frames (~{self.frame_buffer.maxlen/30:.0f}s)")
             logger.info("API Server: http://localhost:8000")
             logger.info("Press Ctrl+C to stop")
             logger.success("=" * 80)
@@ -400,7 +418,7 @@ class VehicleCountingSystem:
             # Keep main thread alive
             while self.running:
                 time.sleep(1)
-                
+            
         except KeyboardInterrupt:
             logger.info("Received keyboard interrupt")
         except Exception as e:
@@ -425,13 +443,18 @@ class VehicleCountingSystem:
             logger.info("Stopping stream reader...")
             self.stream_reader.stop()
         
+        # Stop violation detector (background capture thread)
+        if self.violation_detector:
+            logger.info("Stopping violation detector...")
+            self.violation_detector.stop()
+        
         # Wait for threads to finish
         if self.capture_thread and self.capture_thread.is_alive():
-            logger.info("Waiting for capture thread to finish...")
+            logger.info("Waiting for capture thread...")
             self.capture_thread.join(timeout=3)
         
         if self.inference_thread and self.inference_thread.is_alive():
-            logger.info("Waiting for inference thread to finish...")
+            logger.info("Waiting for inference thread...")
             self.inference_thread.join(timeout=3)
         
         # Print final statistics

@@ -5,13 +5,13 @@ tracker_type: bytetrack
 
 bytetrack:
   # Track activation and confirmation
-  track_high_thresh: 0.5  # High confidence threshold for track activation
+  track_high_thresh: 0.3  # Lower for motorcycles
   track_low_thresh: 0.1   # Low confidence threshold for track recovery
-  new_track_thresh: 0.6   # Threshold for creating new tracks
+  new_track_thresh: 0.3   # Lower threshold for creating new tracks (motorcycles)
   
   # Track lifecycle
-  track_buffer: 30        # Frames to keep lost tracks (1-2 seconds at 30fps)
-  match_thresh: 0.8       # IoU threshold for matching detections to tracks
+  track_buffer: 60        # Longer buffer to keep tracks (2 seconds at 30fps)
+  match_thresh: 0.7       # Slightly lower IoU threshold for matching
   
   # Aspect ratio and motion model
   aspect_ratio_thresh: 3.0  # Max aspect ratio for valid tracks
@@ -23,13 +23,13 @@ bytetrack:
 # Track filtering
 filtering:
   # Minimum number of frames a track must appear to be valid
-  min_hits: 3
+  min_hits: 2
   
   # Maximum age before track is removed (frames)
-  max_age: 30
+  max_age: 60
   
   # Confidence threshold for track updates
-  min_confidence: 0.3
+  min_confidence: 0.25
 
 # Visualization
 visualization:
